@@ -1,9 +1,9 @@
 //! multiEditorTabsControl.ts `computeTabLabels` and `shortenTabLabels`: each file tab's description under
-//! `workbench.editor.labelFormat`, computed once per change to the group's tabs and read while drawing (rscode#1076).
+//! `workbench.editor.labelFormat`, computed once per change to the group's tabs, the label format or the workspace
+//! folders, and read while drawing (rscode#1076).
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::rc::Rc;
 
 use super::super::Workbench;
 use crate::editor::OpenEditor;
@@ -25,7 +25,7 @@ pub(super) struct TabLabel {
 }
 
 /// `getLabelConfigFlags`: the verbosity of the descriptions and whether only repeated names keep theirs.
-fn label_config(label_format: Option<&str>) -> (Verbosity, bool) {
+pub(super) fn label_config(label_format: Option<&str>) -> (Verbosity, bool) {
     match label_format {
         Some("short") => (Verbosity::Short, false),
         Some("medium") => (Verbosity::Medium, false),
@@ -107,14 +107,11 @@ impl Workbench {
         })
     }
 
-    /// `computeTabLabels` for the drawing group, redone only when its file tabs, the label format or the workspace
-    /// folders change: the descriptions by model id.
+    /// `computeTabLabels` for the drawing group, redone only when its tabs change: a new label format or new workspace
+    /// folders clear every group's (configuration.rs `configuration_changed`, `workspace_folders_changed`). A frame
+    /// only hashes the tabs' ids and paths.
     pub(super) fn refresh_tab_descriptions(&self) {
-        let label_format = self.setting("workbench.editor.labelFormat");
-        let label_format = label_format.as_str();
-        let folders = self.workspace_folders();
         let mut hasher = DefaultHasher::new();
-        (label_format, &folders).hash(&mut hasher);
         for tab in &self.editors.editors {
             (tab.model_id, &tab.document().scheme, &tab.document().path).hash(&mut hasher);
         }
@@ -123,7 +120,9 @@ impl Workbench {
         if self.editor_groups.tab_descriptions.borrow().get(&group).is_some_and(|(cached, _)| *cached == key) {
             return;
         }
-        let (verbosity, shorten_duplicates) = label_config(label_format);
+        let label_format = self.setting("workbench.editor.labelFormat");
+        let folders = self.workspace_folders();
+        let (verbosity, shorten_duplicates) = label_config(label_format.as_str());
         // shortcut: only a file's own editors get a description, upgrade when other inputs port `getDescription`.
         let mut ids = Vec::new();
         let mut labels = Vec::new();
@@ -140,7 +139,7 @@ impl Workbench {
             shorten_tab_labels(&mut labels, std::path::MAIN_SEPARATOR_STR);
         }
         let descriptions = ids.into_iter().zip(labels).filter(|(_, label)| !label.description.is_empty()).map(|(id, label)| (id, label.description)).collect();
-        self.editor_groups.tab_descriptions.borrow_mut().insert(group, (key, Rc::new(descriptions)));
+        self.editor_groups.tab_descriptions.borrow_mut().insert(group, (key, descriptions));
     }
 
     /// The tab's description as `refresh_tab_descriptions` last computed it for the drawing group.
@@ -152,6 +151,7 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workbench::editor_groups::tests::workbench_with;
 
     fn labels(tabs: &[(&str, &str, &str)]) -> Vec<TabLabel> {
         tabs.iter().map(|(name, description, long)| TabLabel { name: name.to_string(), description: description.to_string(), long_description: long.to_string() }).collect()
@@ -184,7 +184,8 @@ mod tests {
 
     #[test]
     fn tab_labels_use_long_descriptions_when_medium_ones_clash() {
-        // Two folders outside the workspace with the same relative description.
+        // Two folders whose medium descriptions are the same, as `a.ts` in `src` of two folders of a multi-root workspace
+        // with the same name.
         let mut tabs = labels(&[("a.ts", "src", "~/one/src"), ("a.ts", "src", "~/two/src")]);
         shorten_tab_labels(&mut tabs, "/");
         assert_eq!(descriptions(&tabs), ["~/one/…", "~/two/…"]);
@@ -204,5 +205,40 @@ mod tests {
         assert_eq!(label_config(Some("short")), (Verbosity::Short, false));
         assert_eq!(label_config(Some("medium")), (Verbosity::Medium, false));
         assert_eq!(label_config(Some("long")), (Verbosity::Long, false));
+    }
+
+    /// Two `Cargo.toml` tabs draw the part of their paths that differs and a lone `main.rs` nothing; `labelFormat: short` gives every file tab its
+    /// folder, after the change clears the cached descriptions.
+    #[gpui::test]
+    fn repeated_tab_names_draw_their_distinguishing_folder(cx: &mut gpui::TestAppContext) {
+        let (dir, workbench, cx) = workbench_with("tab-descriptions", &[], cx);
+        let files = ["demo/Cargo.toml", "lib/Cargo.toml", "src/main.rs"];
+        workbench.update_in(cx, |workbench, window, cx| {
+            for file in files {
+                let path = dir.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, "").unwrap();
+                workbench.open_file(path, true, window, cx);
+            }
+        });
+        cx.run_until_parked();
+        let described = |workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            workbench.read_with(cx, |workbench, _| workbench.editors.editors.iter().map(|tab| workbench.tab_description(tab.model_id)).collect::<Vec<_>>())
+        };
+        // No workspace folder: the medium descriptions are whole paths, cut to their last folder (`…/demo`).
+        let first = described(&workbench, cx);
+        let ends = |description: &Option<String>, folder: &str| description.as_deref().is_some_and(|description| description.ends_with(folder));
+        assert!(ends(&first[0], "demo") && ends(&first[1], "lib") && first[2].is_none(), "{first:?}");
+        assert!(cx.debug_bounds("tab-description-0").is_some() && cx.debug_bounds("tab-description-2").is_none());
+        workbench.update(cx, |workbench, cx| {
+            let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None);
+            workbench.settings = std::sync::Arc::new(std::sync::Mutex::new(settings));
+            std::fs::create_dir_all(dir.join("User")).unwrap();
+            std::fs::write(dir.join("User/settings.json"), r#"{ "workbench.editor.labelFormat": "short" }"#).unwrap();
+            workbench.reload_changed_settings_files(cx);
+        });
+        assert_eq!(described(&workbench, cx), [Some("demo".to_owned()), Some("lib".to_owned()), Some("src".to_owned())]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

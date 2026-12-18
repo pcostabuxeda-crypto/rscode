@@ -418,11 +418,7 @@ impl Workbench {
     /// singleEditorTabsControl.ts `getVerbosity` over `workbench.editor.labelFormat`: the folder of a file, short as
     /// its name, medium as the workspace relative path, long as the whole path; an untitled editor's path.
     fn single_tab_description(&self, tab: &OpenEditor) -> Option<String> {
-        let verbosity = match self.setting("workbench.editor.labelFormat").as_str() {
-            Some("short") => tab_labels::Verbosity::Short,
-            Some("long") => tab_labels::Verbosity::Long,
-            _ => tab_labels::Verbosity::Medium,
-        };
+        let (verbosity, _) = tab_labels::label_config(self.setting("workbench.editor.labelFormat").as_str());
         match self.file_description(tab, verbosity, &self.workspace_folders()) {
             Some(description) => Some(description).filter(|description| !description.is_empty()),
             None => self.untitled_description(tab),
@@ -740,7 +736,8 @@ impl Workbench {
                 // Clip only the painted name. Keep the editor's full name for the tab and screen reader.
                 None => label.min_w_0().overflow_hidden().child(div().min_w_0().overflow_hidden().text_ellipsis().child(self.editor_name(editor))),
             })
-            .children(self.untitled_description(editor).or_else(|| self.tab_description(model_id)).map(|description| {
+            // multiEditorTabsControl.ts `redrawTabLabel`: a compact sticky tab shows its icon alone, without a description.
+            .children((!compact).then(|| self.untitled_description(editor).or_else(|| self.tab_description(model_id))).flatten().map(|description| {
                 // iconlabel.css `.label-description`: 0.9em at 0.7 opacity (0.95 in light themes), 0.5em after the name.
                 let opacity = if self.theme.kind == ThemeKind::Light { 0.95 } else { 0.7 };
                 super::icon_label::label_description().debug_selector(move || format!("tab-description-{index}")).opacity(opacity).child(description)
