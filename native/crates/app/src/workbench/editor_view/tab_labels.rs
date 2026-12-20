@@ -86,10 +86,11 @@ impl Workbench {
     /// relative path (after the folder's name in a multi-root workspace), long as the whole tildified path. `None` for
     /// an editor that is not a file's own (diff, untitled, notebook, ...).
     pub(super) fn file_description(&self, tab: &OpenEditor, verbosity: Verbosity, folders: &[std::path::PathBuf]) -> Option<String> {
-        if tab.document().scheme != "file" || self.editors.diffs.contains_key(&tab.model_id) {
+        let document = tab.document();
+        if document.scheme != "file" || self.editors.diffs.contains_key(&tab.model_id) {
             return None;
         }
-        let parent = tab.document().path.parent()?;
+        let parent = document.path.parent()?;
         Some(match verbosity {
             Verbosity::Short => parent.file_name()?.to_string_lossy().into_owned(),
             Verbosity::Long => self.tildify(parent),
